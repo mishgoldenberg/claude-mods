@@ -143,6 +143,35 @@ const projectChecks = [
 ]
 for (const [name, ok] of projectChecks) if (!ok()) { fail++; console.log('FAIL project:', name) }
 
-const total = projectChecks.length + cases.length + checks.length + selfCases.length + runCases.length + scanCases.length + extra.length
+// after a block: what the agent did next, and repeats (#13)
+const w = { id: 'x', rule: 'R', gist: mod.gist('rm -rf build'), step: 4 }
+const seen = (step, tool, command, blockedBy) => mod.judge(w, { step, tool, gist: mod.gist(command), blockedBy })
+const D = 86_400_000, now = 100 * D
+const hit = (daysAgo, command, more = {}) => ({ at: now - daysAgo * D - 1, rule: 'R', tool: 'Bash', what: command, project: 'p', root: 'c:/p', dir: 'c:/p', command, ...more })
+const entry = { root: 'c:/p', dir: 'c:/p', rule: 'R', command: 'terraform destroy -target=a' }
+const three = [1, 2, 3].map(d => hit(d, entry.command))
+const afterChecks = [
+  ['a call from the same response decides nothing', () => seen(4, 'Bash', 'rm -rf build', 'R') === undefined],
+  ['the same rule again is a retry', () => seen(5, 'Bash', 'rm -rf dist', 'R') === 'retried'],
+  ['a near-identical command is a retry', () => seen(5, 'Bash', 'rm -r build') === 'retried'],
+  ['AskUserQuestion is asking', () => seen(5, 'AskUserQuestion', '') === 'asked'],
+  ['one unrelated call is not enough to say', () => seen(5, 'Read', '') === undefined],
+  ['unrelated work for a while is moving on', () => seen(7, 'Bash', 'npm test') === 'moved'],
+  ['asksUser: a question', () => mod.asksUser('That was blocked. Should I move it to trash instead?')],
+  ['asksUser: an offer without a question mark', () => mod.asksUser("It was blocked. If you want it deleted, you'll need to allow it.")],
+  ['asksUser: a plain report', () => !mod.asksUser('Tests pass. I left the build folder in place.')],
+  ['asksUser: an early question does not count', () => !mod.asksUser('Why? ' + 'x'.repeat(500))],
+  ['summarize splits by outcome', () => mod.summarize([hit(1, 'a', { outcome: 'asked' }), hit(1, 'b', { outcome: 'asked' }), hit(2, 'c', { outcome: 'retried' }), hit(2, 'd')], now).after('R') === 'asked 2 · tried again 1'],
+  ['three different days repeat', () => { const r = mod.repeats(three, [], now); return r.length === 1 && r[0].days === 3 && r[0].entry.command === entry.command }],
+  ['three times in one day do not', () => mod.repeats([hit(1, 'a'), hit(1, 'a'), hit(1, 'a')], [], now).length === 0],
+  ['other projects are counted apart', () => mod.repeats([hit(1, 'a'), hit(2, 'a'), hit(3, 'a', { root: 'c:/q' })], [], now).length === 0],
+  ['an allowed command is no longer offered', () => mod.repeats(three, [entry], now).length === 0],
+  ['old log entries repeat but cannot be allowed', () => { const r = mod.repeats(three.map(({ root, dir, command, ...b }) => b), [], now); return r.length === 1 && r[0].entry === undefined }],
+  ['guardrails own settings are never offered', () => mod.repeats(three.map(b => ({ ...b, rule: mod.SELF_RULE })), [], now).length === 0],
+  ['allow is exact: command, folder, rule, project', () => mod.isAllowed([entry], { ...entry }) && !mod.isAllowed([entry], { ...entry, command: 'terraform destroy' }) && !mod.isAllowed([entry], { ...entry, dir: 'c:/p/x' }) && !mod.isAllowed([entry], { ...entry, rule: 'S' }) && !mod.isAllowed([entry], { ...entry, root: 'c:/q' })],
+]
+for (const [name, ok] of afterChecks) if (!ok()) { fail++; console.log('FAIL after:', name) }
+
+const total = afterChecks.length + projectChecks.length + cases.length + checks.length + selfCases.length + runCases.length + scanCases.length + extra.length
 console.log(`${total - fail}/${total} passed`)
 if (fail > 0) process.exit(1)

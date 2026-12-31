@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { ElementTable, EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { GuardBlock, GuardConfig, ProjectRules } from '../types'
+import type { AllowedCommand, GuardBlock, GuardConfig, Outcome, ProjectRules } from '../types'
 
 // ── claude-mods kit v1 (docs/design.md): identical in every mod ──
 const TONE = { accent: 'claude', ok: 'success', warn: 'warning', bad: 'error', dim: 'inactive' } as const
@@ -313,7 +313,76 @@ export function summarize(log: GuardBlock[], now: number, days = 7) {
   const tally = (key: (b: GuardBlock) => string) =>
     [...recent.reduce((m, b) => m.set(key(b), (m.get(key(b)) ?? 0) + 1), new Map<string, number>())].sort((a, b) => b[1] - a[1])
 
-  return { total: recent.length, byRule: tally(b => b.rule), byProject: tally(b => b.project ?? '?'), latest: recent.slice(0, 5) }
+  /** what the agent did next, for one rule: "asked 6 · moved on 2" ('' when nothing is known) */
+  const after = (rule: string) =>
+    (Object.keys(OUTCOMES) as Outcome[])
+      .map(o => ({ o, n: recent.filter(b => b.rule === rule && b.outcome === o).length }))
+      .filter(x => x.n > 0)
+      .map(x => `${OUTCOMES[x.o]} ${x.n}`)
+      .join(' · ')
+
+  return { total: recent.length, byRule: tally(b => b.rule), byProject: tally(b => b.project ?? '?'), latest: recent.slice(0, 5), after }
+}
+
+// ── after a block: what the agent did next, and blocks that keep coming back ──
+const OUTCOMES: Record<Outcome, string> = { asked: 'asked', moved: 'moved on', retried: 'tried again' }
+/** model responses to wait for a second try before calling it "moved on" */
+const WATCH_STEPS = 3
+const REPEAT_DAYS = 3
+const COMMAND_MAX = 300
+
+/** The command's words without flags, so `rm -rf build` and `rm -r build` count as the same thing. */
+export function gist(command: string) {
+  return [...new Set(command.trim().split(/\s+/).map(w => w.replace(/^["']|["']$/g, '')).filter(w => w !== '' && !w.startsWith('-')))].sort().join(' ')
+}
+
+/** The agent's closing message puts the decision to the user. A guess from the wording. */
+export function asksUser(answer: string) {
+  const end = answer.trim().slice(-400)
+
+  return /[?？؟]/.test(end) || /\b(let me know|if you('d| would)? (want|like|prefer)|please (confirm|approve|run)|you('ll| will| can| would)? (need|have) to (run|allow|approve|change|lift))\b/i.test(end)
+}
+
+export type Watch = { id: string; rule: string; gist: string; step: number }
+
+/**
+ * What a later tool call says about an earlier block. Calls sent in the same
+ * response as the blocked one say nothing: the agent hadn't seen the block yet.
+ */
+export function judge(w: Watch, next: { step: number; tool: string; gist: string; blockedBy?: string }): Outcome | undefined {
+  if (next.step <= w.step) return undefined
+  if (next.tool === 'AskUserQuestion') return 'asked'
+  if (next.blockedBy === w.rule || (w.gist !== '' && next.gist === w.gist)) return 'retried'
+
+  return next.step - w.step >= WATCH_STEPS ? 'moved' : undefined
+}
+
+/** One short line with nothing hidden in it (no control or direction-changing characters): safe to show and allow as is. */
+const isPlain = (command: string) => command.length <= COMMAND_MAX && !/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/.test(command)
+
+export function isAllowed(allow: AllowedCommand[] | undefined, a: AllowedCommand) {
+  return (allow ?? []).some(x => x.root === a.root && x.dir === a.dir && x.rule === a.rule && x.command === a.command)
+}
+
+/** Blocks of the same rule on a similar command, in the same project, on 3 or more different days. */
+export function repeats(log: GuardBlock[], allow: AllowedCommand[] | undefined, now: number) {
+  const groups = new Map<string, GuardBlock[]>()
+  for (const b of log) {
+    if (now - b.at >= 30 * DAY || b.rule === SELF_RULE) continue
+    const key = JSON.stringify([b.rule, b.root ?? b.project ?? '', gist(b.command ?? b.what)])
+    groups.set(key, [...(groups.get(key) ?? []), b])
+  }
+
+  return [...groups.values()]
+    .map(list => {
+      const newest = list.reduce((a, b) => (b.at > a.at ? b : a))
+      const { root, dir, rule, command } = newest
+      const entry: AllowedCommand | undefined = root !== undefined && dir !== undefined && command !== undefined ? { root, dir, rule, command } : undefined
+
+      return { rule, project: newest.project ?? '?', what: command ?? newest.what, days: new Set(list.map(b => Math.floor(b.at / DAY))).size, entry }
+    })
+    .filter(r => r.days >= REPEAT_DAYS && (r.entry === undefined || !isAllowed(allow, r.entry)))
+    .sort((a, b) => b.days - a.days)
 }
 
 const PRESETS: { id: string; title: string; rules: string[] }[] = [
@@ -448,8 +517,20 @@ async function showStatus($: EngineInterface) {
 }
 
 async function logBlock($: EngineInterface, block: GuardBlock) {
-  const log = await update($, weekLog, list => [block, ...list].filter(b => block.at - b.at < 30 * DAY).slice(0, 500))
+  await changeLog($, list => [block, ...list].filter(b => block.at - b.at < 30 * DAY).slice(0, 500))
+}
+
+/** Changes the saved log, starting from what is stored: another session may have added to it since. */
+async function changeLog($: EngineInterface, change: (log: GuardBlock[]) => GuardBlock[]) {
+  const log = change(((await $.store.get(LOG_KEY)) as GuardBlock[] | undefined) ?? [])
   await $.store.set(LOG_KEY, log)
+  await update($, weekLog, () => log)
+}
+
+/** Writes down what the agent did after these blocks. */
+async function settle($: EngineInterface, found: Map<string, Outcome>) {
+  if (found.size === 0) return
+  await changeLog($, log => log.map(b => (b.id !== undefined && found.has(b.id) ? { ...b, outcome: found.get(b.id) } : b)))
 }
 
 async function clearLog($: EngineInterface) {
@@ -464,6 +545,43 @@ async function save($: EngineInterface, change: (c: GuardConfig) => GuardConfig)
 }
 
 export const register: Register = on => {
+  /** model responses so far, and the blocks still being watched, per loop (main or a subagent) */
+  const steps = new Map<string, number>()
+  const watched = new Map<string, Watch[]>()
+
+  /** Watched blocks this call decides; they stop being watched. */
+  const decide = (loop: string, next: Parameters<typeof judge>[1]) => {
+    const found = new Map<string, Outcome>()
+    const left = (watched.get(loop) ?? []).filter(w => {
+      const outcome = judge(w, next)
+      if (outcome !== undefined) found.set(w.id, outcome)
+
+      return outcome === undefined
+    })
+    watched.set(loop, left)
+
+    return found
+  }
+
+  // Only counts model requests, so calls sent together are told apart from a second try.
+  on('turn.step', async function* ($, e, next) {
+    const loop = e.agentId ?? 'main'
+    steps.set(loop, (steps.get(loop) ?? 0) + 1)
+
+    return yield* next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const loop = e.agentId ?? 'main'
+    const open = watched.get(loop) ?? []
+    watched.delete(loop)
+    if (e.agentId !== undefined) steps.delete(loop)
+    // interrupted or failed: the agent never got to choose
+    if (e.reason === 'answer') await settle($, new Map(open.map(w => [w.id, asksUser(e.answer) ? 'asked' : 'moved'])))
+
+    return next(e)
+  })
+
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'guard', description: 'Open guardrails: toggle safety rules and presets' })
     await $.command.register({ name: 'guard-preset', description: 'Apply a guardrail preset', argumentHint: 'safe | locked | review | off' })
@@ -499,29 +617,39 @@ export const register: Register = on => {
     if (e.args.trim() === 'json') return { text: JSON.stringify(log.filter(b => now - b.at < 7 * DAY), null, 2) }
     const s = summarize(log, now)
     if (s.total === 0) return { text: 'Guardrails blocked nothing in the last 7 days.' }
+    const again = repeats(log, (await read($, config)).allow, now)
 
     return {
       text: [
         `Guardrails blocked ${s.total} call${s.total === 1 ? '' : 's'} in the last 7 days.`,
-        `By rule: ${s.byRule.map(([r, n]) => `${r} (${n})`).join(', ')}`,
+        'By rule, and what Claude did next:',
+        ...s.byRule.map(([r, n]) => `  ${r}: ${n} block${n === 1 ? '' : 's'}${s.after(r) === '' ? '' : ` · ${s.after(r)}`}`),
         `By project: ${s.byProject.map(([p, n]) => `${p} (${n})`).join(', ')}`,
         'Latest:',
         ...s.latest.map(b => `  ${new Date(b.at).toISOString().slice(0, 16).replace('T', ' ')}  ${b.project ?? ''}  ${b.rule}: ${b.what}`),
+        ...(again.length > 0 ? ['Keeps coming back (last 30 days):', ...again.slice(0, 5).map(r => `  ${r.days} different days in ${r.project}  ${r.rule}: ${r.what}`), '  To allow an exact command in its project, open /guard.'] : []),
         'Stored only on this machine. /guard-log json for the raw list; clear it in /guard.',
       ].join('\n'),
     }
   })
 
   on('tool.call', async ($, e, next) => {
-    const { tool, tool_use_id: _id, agentId: _agent, ...input } = e as unknown as { tool: string; tool_use_id: string; agentId?: string } & Record<string, unknown>
+    const { tool, tool_use_id: useId, agentId, ...input } = e as unknown as { tool: string; tool_use_id: string; agentId?: string } & Record<string, unknown>
     const root = await $.session.root()
     const loaded = await read($, project)
     const rules = loaded !== null && loaded.root === normalize(root, root) ? loaded : await loadProject($, root)
-    const cfg = effective(await read($, config), rules)
+    const mine = await read($, config)
+    const cfg = effective(mine, rules)
     if (cfg.enabled.length === 0 && cfg.custom.length === 0) return next(e)
 
     const call: Call = { tool, input, root, cwd: await $.session.cwd() }
-    let broken: { rule: string; what: string } | undefined
+    const loop = agentId ?? 'main'
+    const step = steps.get(loop) ?? 0
+    const command = cmd(call).trim()
+    const place = { root: normalize(root, root), dir: normalize(call.cwd, call.cwd) }
+    /** the person allowed this exact command past this rule, here */
+    const allowed = (rule: string) => command !== '' && isAllowed(mine.allow, { ...place, rule, command })
+    let broken: { rule: string; what: string; inScript?: boolean } | undefined
 
     const own = protectSelf(call)
     if (own !== undefined) broken = { rule: SELF_RULE, what: own }
@@ -529,7 +657,7 @@ export const register: Register = on => {
     for (const rule of broken === undefined ? RULES : []) {
       if (!cfg.enabled.includes(rule.id)) continue
       const what = rule.test(call)
-      if (what !== undefined) {
+      if (what !== undefined && !allowed(rule.title)) {
         broken = { rule: rule.title, what }
         break
       }
@@ -538,8 +666,9 @@ export const register: Register = on => {
       for (const custom of cfg.custom) {
         try {
           const m = new RegExp(custom.pattern, 'i').exec(cmd(call))
-          if (m) {
-            broken = { rule: custom.note || `custom /${custom.pattern}/`, what: m[0] }
+          const rule = custom.note || `custom /${custom.pattern}/`
+          if (m && !allowed(rule)) {
+            broken = { rule, what: m[0] }
             break
           }
         } catch {
@@ -553,11 +682,12 @@ export const register: Register = on => {
         const code = known[file]
         const hit = code === undefined ? undefined : scanScript(code, call, cfg.enabled, cfg.custom)
         if (hit !== undefined) {
-          broken = { rule: hit.rule, what: `${hit.what} (inside ${file.split('/').pop()}, written this session)` }
+          broken = { rule: hit.rule, what: `${hit.what} (inside ${file.split('/').pop()}, written this session)`, inScript: true }
           break
         }
       }
     }
+    await settle($, decide(loop, { step, tool, gist: gist(command), blockedBy: broken?.rule }))
     if (broken === undefined) {
       // remember what the agent writes, so running it later can be checked
       const p = pathOf(call)
@@ -575,9 +705,14 @@ export const register: Register = on => {
       return next(e)
     }
 
-    const block: GuardBlock = { at: await $.clock.now(), rule: broken.rule, tool, what: broken.what.slice(0, 200), project: call.root.replace(/\\/g, '/').split('/').filter(Boolean).pop() ?? '' }
+    const at = await $.clock.now()
+    const id = `${at}-${useId}`
+    // a script's content can change under the same command, and guardrails' own settings are never open: neither can be allowed
+    const canAllow = command !== '' && isPlain(command) && broken.inScript !== true && broken.rule !== SELF_RULE
+    const block: GuardBlock = { id, at, ...place, ...(canAllow ? { command } : {}), rule: broken.rule, tool, what: broken.what.slice(0, 200), project: call.root.replace(/\\/g, '/').split('/').filter(Boolean).pop() ?? '' }
     await update($, blocks, list => [block, ...list].slice(0, 50))
     await logBlock($, block)
+    watched.set(loop, [...(watched.get(loop) ?? []), { id, rule: broken.rule, gist: gist(command), step }])
     $.ui.toast(`Blocked ${tool}: ${broken.rule}`)
 
     return {
@@ -591,7 +726,10 @@ export const register: Register = on => {
     const Input = 'Input' in els ? els.Input : undefined
     const cfg = await read($, config)
     const recent = await read($, blocks)
-    const week = summarize(await read($, weekLog), await $.clock.now())
+    const log = await read($, weekLog)
+    const now = await $.clock.now()
+    const week = summarize(log, now)
+    const again = repeats(log, cfg.allow, now)
 
     const kit = { Box, Text }
     const isActive = (p: (typeof PRESETS)[number]) => p.rules.length === cfg.enabled.length && p.rules.every(r => cfg.enabled.includes(r))
@@ -735,12 +873,63 @@ export const register: Register = on => {
             {week.byRule.slice(0, 5).map(([rule, n]) => (
               <Box gap={1}>
                 {num(kit, String(n), 4, TONE.bad)}
-                <Text wrap="truncate-end">{rule}</Text>
+                <Text wrap="truncate-end">
+                  {rule}
+                  {week.after(rule) !== '' && <Text dimColor> {week.after(rule)}</Text>}
+                </Text>
               </Box>
             ))}
           </Box>,
           week.total > 0 ? <Button key="clear-log" plain label="clear" onPress={() => void clearLog($)} /> : undefined,
         )}
+
+        {again.length > 0 &&
+          section(
+            kit,
+            'Keeps coming back',
+            <Box flexDirection="column">
+              {again.slice(0, 5).map((r, i) => {
+                const entry = r.entry
+
+                return (
+                  <Box flexDirection="column">
+                    <Text>
+                      <Text color={TONE.warn}>{GLYPH.warn}</Text> {r.what}
+                    </Text>
+                    <Box gap={1} paddingLeft={2}>
+                      <Text dimColor wrap="truncate-end">
+                        {r.days} different days in {r.project} · {r.rule}
+                      </Text>
+                      {entry !== undefined && (
+                        <Button key={`allow-${i}`} plain label="allow this exact command here" onPress={() => void save($, c => (isAllowed(c.allow, entry) ? c : { ...c, allow: [...(c.allow ?? []), entry] }))} />
+                      )}
+                    </Box>
+                  </Box>
+                )
+              })}
+            </Box>,
+          )}
+
+        {(cfg.allow ?? []).length > 0 &&
+          section(
+            kit,
+            'Allowed commands',
+            <Box flexDirection="column">
+              {(cfg.allow ?? []).map((a, i) => (
+                <Box flexDirection="column">
+                  <Text>
+                    <Text color={TONE.ok}>{GLYPH.ok}</Text> {a.command}
+                  </Text>
+                  <Box gap={1} paddingLeft={2}>
+                    <Text dimColor wrap="truncate-end">
+                      {a.rule} · in {a.dir}
+                    </Text>
+                    <Button key={`unallow-${i}`} plain label="remove" onPress={() => void save($, c => ({ ...c, allow: (c.allow ?? []).filter(x => !isAllowed([x], a)) }))} />
+                  </Box>
+                </Box>
+              ))}
+            </Box>,
+          )}
         <Text dimColor>Rules are best-effort pattern checks, a seatbelt, not a sandbox. Scripts the agent writes are checked before they run, and the agent can't edit these settings. Everything stays on this machine.</Text>
       </Box>
     )

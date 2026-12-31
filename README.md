@@ -38,7 +38,7 @@ They are deliberately boring about tokens. Only two of them call a model themsel
 | 📈 **usage-meter** | 5-hour and 7-day plan-limit bars with reset countdown, **burn rate and "full in ~2.3h"**, session cost, cache hit ratio (and why it's low), tokens-per-turn sparkline (drawn as charts in the desktop app) |
 | 🔔 **notify** | Notification inbox plus **native OS notifications** (Windows, macOS, Linux) when a long turn ends, a subagent or background task finishes, Claude asks you something, or **an approval has been waiting 15s** |
 | 👀 **activity** | What Claude is doing *this second*: thinking, running `$ npm test` for 0m42s, **waiting for YOUR approval**, which subagents run, and its todo plan with progress |
-| 🛡️ **guardrails** | Clickable safety rules with presets (Safe defaults, Locked to project, Read-only review): block `rm -rf`, mass `kubectl`/`oc` deletes, `terraform destroy`, force-push, destructive git, `.env` and key files, sudo, installs, network; keep Claude inside the project; add your own patterns. Checks scripts the agent wrote before they run, takes **per-project rules** from `.claude/guardrails.json`, and keeps a weekly log of what it blocked |
+| 🛡️ **guardrails** | Clickable safety rules with presets (Safe defaults, Locked to project, Read-only review): block `rm -rf`, mass `kubectl`/`oc` deletes, `terraform destroy`, force-push, destructive git, `.env` and key files, sudo, installs, network; keep Claude inside the project; add your own patterns. Checks scripts the agent wrote before they run, takes **per-project rules** from `.claude/guardrails.json`, and keeps a weekly log of what it blocked and what Claude did next |
 | ✍️ **prompt-coach** | Before a *vague* prompt is sent, a small fast model suggests a sharper one. You pick **Send improved / Send mine / Edit**. Never rewrites silently, never touches "yes" or "continue" |
 | 🧰 **toolbox** | Every tool Claude can use (built-in and MCP, grouped by server) in plain language, how often each was used, and **suggestions for the project you're in** |
 | ⌨️ **command-hub** | The built-in commands you're probably missing, each with *when to use it*; a searchable list of everything installed; a form to create your own slash command; tips when your prompt matches one ("undo that" → `/rewind`) |
@@ -174,7 +174,7 @@ claude --plugin-dir claude-mods/plugins/activity --plugin-dir claude-mods/plugin
 | `/activity` | activity | Open the live activity panel |
 | `/guard` | guardrails | Open the rules panel |
 | `/guard-preset <safe\|locked\|review\|off>` | guardrails | Apply a preset |
-| `/guard-log [json]` | guardrails | What guardrails blocked in the last 7 days |
+| `/guard-log [json]` | guardrails | What guardrails blocked in the last 7 days, and what Claude did next |
 | `/coach [on\|off]` | prompt-coach | Turn the prompt coach on or off |
 | `/tools` | toolbox | Open the tools panel and project suggestions |
 | `/cmds` | command-hub | Open the command hub |
@@ -256,7 +256,9 @@ Whatever the preset, while any rule is on:
 
 - **Scripts are checked before they run.** A file the agent creates with `Write` in this session (and edits after that) is remembered, and when a shell command runs it (`bash cleanup.sh`, `python tools/x.py`, `./run`, `node a.mjs`), its code is checked against your enabled rules and patterns first. `os.system("rm -rf …")` inside a Python file counts.
 - **The agent can't edit guardrails' own settings, or a project's `.claude/guardrails.json`.** `Write`/`Edit` on them, and the obvious shell writes (`sed -i`, `>`, `tee`, `cp`, `mv`, `rm`), are denied with the same "ask the user" message.
-- **Blocks are logged.** Every block is kept for 30 days on this machine. The panel shows the last 7 days by rule, `/guard-log` prints a summary (`/guard-log json` for the raw list), and **clear** wipes it. Commands are cut to 200 characters.
+- **Blocks are logged.** Every block is kept for 30 days on this machine. The panel shows the last 7 days by rule, `/guard-log` prints a summary (`/guard-log json` for the raw list), and **clear** wipes it. The matched text is cut to 200 characters; a command of up to 300 characters is also kept whole, with its folder, so you can allow it later.
+- **You see what Claude did next.** Each rule shows how often Claude *asked* you, *moved on*, or *tried again* (the same rule again, or nearly the same command). "Asked" is judged from the wording of Claude's last message, so read it as a good guess. Interrupted turns aren't counted.
+- **Blocks that keep coming back are pointed out.** When the same rule stops a similar command in the same project on 3 or more different days (last 30), `/guard` offers *allow this exact command here*. That lets through that command only, past that rule only, in that folder only; every other rule still checks it. Remove it any time under *Allowed commands*. Commands that run a script Claude wrote can't be allowed this way, since the script can change.
 
 ---
 
