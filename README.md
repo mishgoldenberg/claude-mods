@@ -7,7 +7,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/mishgoldenberg/claude-mods/ci.yml?branch=main&style=for-the-badge&label=CI&logo=githubactions&logoColor=white)](https://github.com/mishgoldenberg/claude-mods/actions/workflows/ci.yml)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-≥2.1.286-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://claude.com/claude-code)
 [![TypeScript](https://img.shields.io/badge/TypeScript-Function_Hooks-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Mods](https://img.shields.io/badge/Mods-11-8A63D2?style=for-the-badge)](#-features)
+[![Mods](https://img.shields.io/badge/Mods-13-8A63D2?style=for-the-badge)](#-features)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](LICENSE)
 
 <img src="docs/demo-guardrails.gif" alt="guardrails blocking an agent's oc delete all --all before it runs" width="900">
@@ -22,9 +22,9 @@
 
 Claude Code is a black box while it works. You can't see the context window filling up until it compacts away the decision you made an hour ago. You find out you've burned your 5-hour limit when it stops answering. You approve a command, tab away, and come back ten minutes later to find it has been waiting on a *second* approval the whole time. And most people discover `/rewind` only after the edit they wanted to undo.
 
-**claude-mods** is a set of small plugins that open that box. Each mod is a standalone Claude Code plugin built on **function hooks**, the in-process plugin API: it sees every prompt, tool call and turn as it happens, and it can draw panels, toasts and status lines inside Claude Code itself. Install all eleven or only the ones you want.
+**claude-mods** is a set of small plugins that open that box. Each mod is a standalone Claude Code plugin built on **function hooks**, the in-process plugin API: it sees every prompt, tool call and turn as it happens, and it can draw panels, toasts and status lines inside Claude Code itself. Install all of them or only the ones you want.
 
-They are deliberately boring about tokens. Nine of the eleven never call a model. The two that do (prompt-coach's review and context-keeper's handoff note) say so and are easy to turn off.
+They are deliberately boring about tokens. Only two of them call a model themselves (prompt-coach's review and context-keeper's handoff note); they say so and are easy to turn off. fable-crew makes no calls of its own, but the subagents it adds use your plan when Claude runs them.
 
 ---
 
@@ -38,7 +38,7 @@ They are deliberately boring about tokens. Nine of the eleven never call a model
 | 📈 **usage-meter** | 5-hour and 7-day plan-limit bars with reset countdown, **burn rate and "full in ~2.3h"**, session cost, cache hit ratio (and why it's low), tokens-per-turn sparkline (drawn as charts in the desktop app) |
 | 🔔 **notify** | Notification inbox plus **native OS notifications** (Windows, macOS, Linux) when a long turn ends, a subagent or background task finishes, Claude asks you something, or **an approval has been waiting 15s** |
 | 👀 **activity** | What Claude is doing *this second*: thinking, running `$ npm test` for 0m42s, **waiting for YOUR approval**, which subagents run, and its todo plan with progress |
-| 🛡️ **guardrails** | Clickable safety rules with presets (Safe defaults, Locked to project, Read-only review): block `rm -rf`, mass `kubectl`/`oc` deletes, `terraform destroy`, force-push, destructive git, `.env` and key files, sudo, installs, network; keep Claude inside the project; add your own patterns. Checks scripts the agent wrote before they run, and keeps a weekly log of what it blocked |
+| 🛡️ **guardrails** | Clickable safety rules with presets (Safe defaults, Locked to project, Read-only review): block `rm -rf`, mass `kubectl`/`oc` deletes, `terraform destroy`, force-push, destructive git, `.env` and key files, sudo, installs, network; keep Claude inside the project; add your own patterns. Checks scripts the agent wrote before they run, takes **per-project rules** from `.claude/guardrails.json`, and keeps a weekly log of what it blocked |
 | ✍️ **prompt-coach** | Before a *vague* prompt is sent, a small fast model suggests a sharper one. You pick **Send improved / Send mine / Edit**. Never rewrites silently, never touches "yes" or "continue" |
 | 🧰 **toolbox** | Every tool Claude can use (built-in and MCP, grouped by server) in plain language, how often each was used, and **suggestions for the project you're in** |
 | ⌨️ **command-hub** | The built-in commands you're probably missing, each with *when to use it*; a searchable list of everything installed; a form to create your own slash command; tips when your prompt matches one ("undo that" → `/rewind`) |
@@ -97,7 +97,7 @@ They are deliberately boring about tokens. Nine of the eleven never call a model
 
 **What it draws.** Panels are `ui.render` hooks returning a small element tree (`Box`, `Text`, `Button`, `Input`) that Claude Code draws natively in the terminal and the desktop app. State lives in the engine (`$.state`), so panels survive a hot reload and redraw only when their data changes.
 
-**What it costs.** Nothing, for nine of the mods. They read numbers the engine already has (`$.session.usage()`, `$.tool.list()`, `$.command.list()`). The two model calls are opt-out and listed under [Honest limits](#️-honest-limits).
+**What it costs.** Nothing, for most of the mods. They read numbers the engine already has (`$.session.usage()`, `$.tool.list()`, `$.command.list()`). The two model calls are opt-out and listed under [Honest limits](#️-honest-limits).
 
 ---
 
@@ -125,7 +125,7 @@ Restart Claude Code. The first session says hello once ("claude-mods ready: /mod
 | **Safety only** | guardrails, notify |
 | **Essentials** | guardrails, activity, notify, context-keeper, usage-meter |
 | **Zero tokens** | every mod that never calls a model |
-| **Everything** | all eleven |
+| **Everything** | every mod in the manager's list |
 
 Presets turn off what they don't list and never remove anything. Changes apply in your next session.
 
@@ -235,12 +235,27 @@ Options appear in `/config` once a mod is installed, or go in `~/.claude/setting
 | `jail-all` | any file tool outside the project, `cd` out of it | Locked |
 | `read-only` | all edits; shell limited to look-only commands | Review |
 
-Guardrails turns on **Safe defaults** the first time it loads. `/guard-preset off` turns everything off.
+Guardrails turns on **Safe defaults** the first time it loads. `/guard-preset off` turns all your own rules off; a project file's rules still apply in that project.
+
+**Per-project rules.** Your rules apply everywhere. To add more in one project, put a `.claude/guardrails.json` in it (commit it to share it with your team):
+
+```json
+{
+  "preset": "locked",
+  "enable": ["no-installs"],
+  "custom": [{ "pattern": "terraform\\s+apply", "note": "apply goes through CI" }]
+}
+```
+
+- Every key is optional: `preset` (`safe`, `locked`, `review`), `enable` and `disable` (rule ids from the table), `custom` (regex on shell commands).
+- **A project file can only tighten.** What it lists in `disable` stays on until you press *let this project turn rules off* in `/guard`. That choice is saved in your own settings, per project, so a repo you clone can't switch your protection off.
+- The panel shows which rules come from the project file, and anything in it that couldn't be used (a typo in a rule id, an invalid regex). The rest of the file still applies.
+- It is read when a session starts, when the session moves to another project, and when you open `/guard`.
 
 Whatever the preset, while any rule is on:
 
 - **Scripts are checked before they run.** A file the agent creates with `Write` in this session (and edits after that) is remembered, and when a shell command runs it (`bash cleanup.sh`, `python tools/x.py`, `./run`, `node a.mjs`), its code is checked against your enabled rules and patterns first. `os.system("rm -rf …")` inside a Python file counts.
-- **The agent can't edit guardrails' own settings.** `Write`/`Edit` on them, and the obvious shell writes (`sed -i`, `>`, `tee`, `cp`, `mv`, `rm`), are denied with the same "ask the user" message.
+- **The agent can't edit guardrails' own settings, or a project's `.claude/guardrails.json`.** `Write`/`Edit` on them, and the obvious shell writes (`sed -i`, `>`, `tee`, `cp`, `mv`, `rm`), are denied with the same "ask the user" message.
 - **Blocks are logged.** Every block is kept for 30 days on this machine. The panel shows the last 7 days by rule, `/guard-log` prints a summary (`/guard-log json` for the raw list), and **clear** wipes it. Commands are cut to 200 characters.
 
 ---
