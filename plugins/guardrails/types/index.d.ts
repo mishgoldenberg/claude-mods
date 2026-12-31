@@ -7,7 +7,14 @@ export type GuardConfig = {
   known?: string[]
   /** projects (normalized roots) whose own file may also turn rules off */
   trusted?: string[]
+  /** exact commands the person allowed past one rule, in one folder of one project */
+  allow?: AllowedCommand[]
 }
+
+export type AllowedCommand = { root: string; dir: string; rule: string; command: string }
+
+/** what the agent did after a block: tried the same thing again, asked the user, or moved on */
+export type Outcome = 'retried' | 'asked' | 'moved'
 
 /** a project's own `.claude/guardrails.json`, as read */
 export type ProjectRules = {
@@ -22,7 +29,21 @@ export type ProjectRules = {
   problems: string[]
 }
 
-export type GuardBlock = { at: number; rule: string; tool: string; what: string; project?: string }
+export type GuardBlock = {
+  at: number
+  rule: string
+  tool: string
+  what: string
+  project?: string
+  id?: string
+  outcome?: Outcome
+  /** the project's normalized root */
+  root?: string
+  /** the folder the command ran in (normalized) */
+  dir?: string
+  /** the whole command, kept only when it is one short plain line that may be allowed later */
+  command?: string
+}
 
 declare module 'claude-code' {
   interface PluginState {
