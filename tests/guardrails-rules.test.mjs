@@ -79,6 +79,11 @@ const selfCases = [
   [bash('cp hooks.tsx .claude/worktrees/x/plugins/guardrails/hooks/'), false],
   [bash('rm $HOME/.claude/plugins/data/guardrails/store.json'), true],
   [bash('Set-Content C:\\Users\\me\\.claude\\plugins\\data\\guardrails\\store.json "{}"'), true],
+  // a project's own rules file (#8)
+  [file('Write', '.claude/guardrails.json'), true], [file('Edit', 'C:\\Users\\me\\proj\\.claude\\guardrails.json'), true],
+  [file('Read', '.claude/guardrails.json'), false], [file('Write', '.claude/settings.json'), false],
+  [bash('echo {} > .claude/guardrails.json'), true], [bash('rm .claude/guardrails.json'), true], [bash('git rm ./.claude/guardrails.json'), true],
+  [bash('cat .claude/guardrails.json'), false], [bash('git add .claude/guardrails.json'), false], [bash('cp a.json .claude/guardrails.json.bak'), false],
 ]
 for (const [call, expect] of selfCases) {
   if ((mod.protectSelf(call) !== undefined) !== expect) { fail++; console.log('FAIL protectSelf', JSON.stringify(call.input), 'expected', expect) }
@@ -118,6 +123,26 @@ const extra = [
 ]
 for (const [name, ok] of extra) if (!ok()) { fail++; console.log('FAIL', name) }
 
-const total = cases.length + checks.length + selfCases.length + runCases.length + scanCases.length + extra.length
+// per-project rules (#8)
+const project = json => ({ root: 'c:/users/me/proj', found: true, ...mod.parseProject(typeof json === 'string' ? json : JSON.stringify(json)) })
+const mine = { enabled: ['no-rm-rf', 'no-sudo'], custom: [{ pattern: 'mine', note: '' }] }
+const projectChecks = [
+  ['no project file: global rules as they are', () => { const r = mod.effective(mine, null); return r.enabled.join() === 'no-rm-rf,no-sudo' && r.custom.length === 1 }],
+  ['enable and custom add to the global set', () => { const r = mod.effective(mine, project({ enable: ['no-network'], custom: ['x'] })); return r.enabled.length === 3 && r.added.join() === 'no-network' && r.custom.length === 2 }],
+  ['a preset adds its rules and drops none', () => { const r = mod.effective(mine, project({ preset: 'review' })); return r.enabled.includes('read-only') && r.enabled.includes('no-rm-rf') }],
+  ['preset off drops nothing', () => mod.effective(mine, project({ preset: 'off' })).enabled.length === 2],
+  ['disable is refused by default', () => { const r = mod.effective(mine, project({ disable: ['no-sudo'] })); return r.enabled.includes('no-sudo') && r.refused.join() === 'no-sudo' }],
+  ['disable works once the project is trusted', () => { const r = mod.effective({ ...mine, trusted: ['c:/users/me/proj'] }, project({ disable: ['no-sudo'] })); return !r.enabled.includes('no-sudo') && r.removed.join() === 'no-sudo' }],
+  ['trust is per project', () => mod.effective({ ...mine, trusted: ['c:/users/me/else'] }, project({ disable: ['no-sudo'] })).enabled.includes('no-sudo')],
+  ['the file cannot trust itself', () => { const p = project({ trusted: ['c:/users/me/proj'], disable: ['no-sudo'] }); return mod.effective(mine, p).enabled.includes('no-sudo') && p.problems.length === 1 }],
+  ['bad parts are reported, good parts kept', () => { const p = project({ preset: 'nope', enable: ['no-network', 'zzz'], custom: ['(', { note: 'x' }, { pattern: 'ok', note: 'n' }] }); return p.problems.length === 4 && p.enable.length === 1 && p.custom.length === 1 && p.custom[0].note === 'n' }],
+  ['wrong types never throw', () => ['[]', 'null', '1', '', '{"enable":"x","disable":5,"custom":{}}', '{"custom":[null,1]}'].every(t => project(t).problems.length > 0)],
+  ['a byte-order mark is fine', () => project('\uFEFF{"enable":["no-network"]}').enable.length === 1],
+  ['notes are one short line, long patterns are refused', () => { const p = project({ custom: [{ pattern: 'a', note: `x\n\n${'y'.repeat(500)}` }, 'b'.repeat(301)] }); return p.custom.length === 1 && p.custom[0].note.length === 100 && !p.custom[0].note.includes('\n') && p.problems.length === 1 }],
+  ['upgrade keeps trusted projects', () => mod.upgrade({ ...mine, trusted: ['a'] }).trusted.join() === 'a'],
+]
+for (const [name, ok] of projectChecks) if (!ok()) { fail++; console.log('FAIL project:', name) }
+
+const total = projectChecks.length + cases.length + checks.length + selfCases.length + runCases.length + scanCases.length + extra.length
 console.log(`${total - fail}/${total} passed`)
 if (fail > 0) process.exit(1)

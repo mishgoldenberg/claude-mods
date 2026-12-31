@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { ElementTable, EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { GuardBlock, GuardConfig } from '../types'
+import type { GuardBlock, GuardConfig, ProjectRules } from '../types'
 
 // ── claude-mods kit v1 (docs/design.md): identical in every mod ──
 const TONE = { accent: 'claude', ok: 'success', warn: 'warning', bad: 'error', dim: 'inactive' } as const
@@ -56,6 +56,9 @@ const scripts = atom({ plugin: 'guardrails', key: 'scripts' } as const, {})
 /** the 30-day block log: loaded from the store at session start, saved back on every block */
 const weekLog = atom({ plugin: 'guardrails', key: 'log' } as const, [])
 const LOG_KEY = 'log'
+/** what the current project's own .claude/guardrails.json asks for (null: not read yet) */
+const project = atom({ plugin: 'guardrails', key: 'project' } as const, null)
+const PROJECT_FILE = '.claude/guardrails.json'
 const DAY = 86_400_000
 
 /** `raw`: the command is a script's own code, so quoted strings are not prose */
@@ -232,11 +235,20 @@ const SHELL_WRITE = /\bsed\b[^;&|]*\s-i\b|\btee\b|\b(cp|mv|rm|del|Copy-Item|Move
 const REDIRECT_TO_OWN = new RegExp(String.raw`(^|[^\d&])>>?\s*["']?` + HOME, 'i')
 export const SELF_RULE = 'Protect guardrails settings'
 
-/** The call would write to guardrails' own settings: returns what it touched. A repo's own .claude folder doesn't count. */
+/** a project's rules file: `.claude/guardrails.json` in any project */
+const PROJECT_CONFIG = /(^|[\\/\s"'=>])\.claude[\\/]+guardrails\.json(?![\w.-])/i
+const REDIRECT_TO_PROJECT = /(^|[^\d&])>>?\s*["']?[^\s"';&|<>]*\.claude[\\/]+guardrails\.json(?![\w.-])/i
+
+/**
+ * The call would write to guardrails' own settings, or to a project's rules file:
+ * returns what it touched. The rest of a repo's own .claude folder doesn't count.
+ */
 export function protectSelf(c: Call): string | undefined {
   const p = pathOf(c)
+  if (p !== undefined && WRITE_TOOLS.has(c.tool) && normalize(p, c.cwd).toLowerCase().endsWith(`/${PROJECT_FILE}`)) return p
   if (p !== undefined && WRITE_TOOLS.has(c.tool) && OWN_CONFIG.test(`/${p.replace(/\\/g, '/')}`) && outside(c, p)) return p
   for (const part of cmd(c).split(/&&|\|\||[;\n]/)) {
+    if (REDIRECT_TO_PROJECT.test(part) || (PROJECT_CONFIG.test(part) && SHELL_WRITE.test(part))) return part.trim()
     if (REDIRECT_TO_OWN.test(part) || (HOME_CONFIG.test(part) && SHELL_WRITE.test(part))) return part.trim()
   }
 
@@ -328,6 +340,113 @@ export function upgrade(cfg: GuardConfig): GuardConfig {
   return { ...cfg, enabled: preset ? [...preset.rules] : cfg.enabled, known: RULES.map(r => r.id) }
 }
 
+// ── per-project rules: .claude/guardrails.json in the project ──
+const PROJECT_PATTERNS_MAX = 50
+const PATTERN_LENGTH_MAX = 300
+/** a note reaches the agent in the block message, and the file may come from a cloned repo: one short line */
+const NOTE_LENGTH_MAX = 100
+const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
+
+/** Reads a project's rules file. Anything it can't use is listed in `problems`; the rest still applies. */
+export function parseProject(text: string): Omit<ProjectRules, 'root'> {
+  const out: Omit<ProjectRules, 'root'> = { enable: [], disable: [], custom: [], problems: [] }
+  let raw: unknown
+  try {
+    raw = JSON.parse(text.replace(/^\uFEFF/, ''))
+  } catch {
+    return { ...out, problems: ['not valid JSON'] }
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { ...out, problems: ['must be a JSON object'] }
+  const file = raw as Record<string, unknown>
+  for (const key of Object.keys(file)) {
+    if (!['$schema', 'preset', 'enable', 'disable', 'custom'].includes(key)) out.problems.push(`unknown setting "${key}"`)
+  }
+  if (file.preset !== undefined) {
+    const preset = PRESETS.find(p => p.id === file.preset)
+    if (preset) out.preset = preset.id
+    else out.problems.push(`unknown preset "${String(file.preset)}"`)
+  }
+  for (const key of ['enable', 'disable'] as const) {
+    if (file[key] !== undefined && !Array.isArray(file[key])) out.problems.push(`"${key}" must be a list of rule ids`)
+    for (const id of strings(file[key])) {
+      if (RULES.some(r => r.id === id)) out[key].push(id)
+      else out.problems.push(`unknown rule "${id}"`)
+    }
+  }
+  if (file.custom !== undefined && !Array.isArray(file.custom)) out.problems.push('"custom" must be a list of patterns')
+  for (const entry of Array.isArray(file.custom) ? (file.custom as unknown[]) : []) {
+    const item = typeof entry === 'string' ? { pattern: entry } : ((entry ?? {}) as { pattern?: unknown; note?: unknown })
+    if (typeof item.pattern !== 'string' || item.pattern === '') {
+      out.problems.push('a custom entry has no "pattern"')
+      continue
+    }
+    if (item.pattern.length > PATTERN_LENGTH_MAX) {
+      out.problems.push(`a pattern is longer than ${PATTERN_LENGTH_MAX} characters`)
+      continue
+    }
+    try {
+      new RegExp(item.pattern, 'i')
+    } catch {
+      out.problems.push(`invalid pattern /${item.pattern}/`)
+      continue
+    }
+    if (out.custom.length >= PROJECT_PATTERNS_MAX) {
+      out.problems.push(`only the first ${PROJECT_PATTERNS_MAX} patterns are used`)
+      break
+    }
+    out.custom.push({ pattern: item.pattern, note: 'note' in item && typeof item.note === 'string' ? item.note.replace(/\s+/g, ' ').trim().slice(0, NOTE_LENGTH_MAX) : '' })
+  }
+
+  return out
+}
+
+/** The person allowed this project's file to turn rules off (saved in their own settings, never in the project). */
+const isTrusted = (cfg: GuardConfig, p: ProjectRules | null) => p !== null && (cfg.trusted ?? []).includes(p.root)
+
+/**
+ * The rules that apply here: the person's own, plus what the project file adds.
+ * A project file can only tighten: its `disable` list counts once the person has
+ * allowed it for that project, so a cloned repo can't switch protection off.
+ */
+export function effective(cfg: GuardConfig, p: ProjectRules | null) {
+  const asked = p === null ? [] : [...(PRESETS.find(x => x.id === p.preset)?.rules ?? []), ...p.enable]
+  const off = p !== null && isTrusted(cfg, p) ? p.disable : []
+  const enabled = RULES.map(r => r.id).filter(id => (cfg.enabled.includes(id) || asked.includes(id)) && !off.includes(id))
+
+  return {
+    enabled,
+    custom: [...cfg.custom, ...(p?.custom ?? [])],
+    /** on because of the project file alone */
+    added: enabled.filter(id => !cfg.enabled.includes(id)),
+    /** off because of the project file */
+    removed: cfg.enabled.filter(id => off.includes(id)),
+    /** the project file wants these off, and the person hasn't allowed it */
+    refused: p === null || isTrusted(cfg, p) ? [] : p.disable.filter(id => cfg.enabled.includes(id) || asked.includes(id)),
+  }
+}
+
+/** Reads the current project's rules file into state. Called at session start, when the project changes, and from /guard. */
+async function loadProject($: EngineInterface, folder: string): Promise<ProjectRules> {
+  const root = normalize(folder, folder)
+  const path = `${folder.replace(/[\\/]+$/, '')}/${PROJECT_FILE}`
+  let next: ProjectRules = { root, enable: [], disable: [], custom: [], problems: [] }
+  if (await $.fs.exists(path).catch(() => false)) {
+    const text = await $.fs.read(path).catch(() => undefined)
+    next = { root, found: true, ...(text === undefined ? { enable: [], disable: [], custom: [], problems: ['could not be read'] } : parseProject(text)) }
+  }
+  await update($, project, () => next)
+  await showStatus($)
+
+  return next
+}
+
+/** The status-line entry: how many rules apply in this project. */
+async function showStatus($: EngineInterface) {
+  const rules = effective(await read($, config), await read($, project))
+  const count = rules.enabled.length + rules.custom.length
+  $.ui.status(count > 0 ? `guard ${count} rules` : undefined)
+}
+
 async function logBlock($: EngineInterface, block: GuardBlock) {
   const log = await update($, weekLog, list => [block, ...list].filter(b => block.at - b.at < 30 * DAY).slice(0, 500))
   await $.store.set(LOG_KEY, log)
@@ -338,11 +457,10 @@ async function clearLog($: EngineInterface) {
   await $.store.set(LOG_KEY, [])
 }
 
-async function save($: EngineInterface,change: (c: GuardConfig) => GuardConfig) {
+async function save($: EngineInterface, change: (c: GuardConfig) => GuardConfig) {
   const next = await update($, config, change)
   await $.store.set(STORE_KEY, next)
-  const count = next.enabled.length + next.custom.length
-  $.ui.status(count > 0 ? `guard ${count} rules` : undefined)
+  await showStatus($)
 }
 
 export const register: Register = on => {
@@ -354,11 +472,14 @@ export const register: Register = on => {
     await save($, () => (stored === undefined ? { enabled: PRESETS[0]?.rules ?? [], custom: [], known: RULES.map(r => r.id) } : upgrade(stored)))
     const savedLog = ((await $.store.get(LOG_KEY)) as GuardBlock[] | undefined) ?? []
     await update($, weekLog, () => savedLog)
+    const rules = await loadProject($, await $.session.root())
+    if (rules.problems.length > 0) $.ui.toast(`${PROJECT_FILE}: ${rules.problems[0]}. See /guard.`)
 
     return next(e)
   })
 
   on('command.run', { command: 'guard' }, async $ => {
+    await loadProject($, await $.session.root())
     await $.ui.open({ id: PANE, title: 'Guardrails' })
 
     return { text: 'Guardrails panel opened.' }
@@ -393,10 +514,13 @@ export const register: Register = on => {
 
   on('tool.call', async ($, e, next) => {
     const { tool, tool_use_id: _id, agentId: _agent, ...input } = e as unknown as { tool: string; tool_use_id: string; agentId?: string } & Record<string, unknown>
-    const cfg = await read($, config)
+    const root = await $.session.root()
+    const loaded = await read($, project)
+    const rules = loaded !== null && loaded.root === normalize(root, root) ? loaded : await loadProject($, root)
+    const cfg = effective(await read($, config), rules)
     if (cfg.enabled.length === 0 && cfg.custom.length === 0) return next(e)
 
-    const call: Call = { tool, input, root: await $.session.root(), cwd: await $.session.cwd() }
+    const call: Call = { tool, input, root, cwd: await $.session.cwd() }
     let broken: { rule: string; what: string } | undefined
 
     const own = protectSelf(call)
@@ -472,7 +596,9 @@ export const register: Register = on => {
     const kit = { Box, Text }
     const isActive = (p: (typeof PRESETS)[number]) => p.rules.length === cfg.enabled.length && p.rules.every(r => cfg.enabled.includes(r))
     const active = PRESETS.find(isActive)
-    const count = cfg.enabled.length + cfg.custom.length
+    const here = await read($, project)
+    const rules = effective(cfg, here)
+    const count = rules.enabled.length + rules.custom.length
     const status =
       count === 0
         ? 'all rules off'
@@ -492,11 +618,46 @@ export const register: Register = on => {
           </Box>,
         )}
 
+        {here?.found === true &&
+          section(
+            kit,
+            `This project (${PROJECT_FILE})`,
+            <Box flexDirection="column">
+              {here.preset !== undefined && <Text wrap="truncate-end">Preset: {PRESETS.find(p => p.id === here.preset)?.title ?? here.preset}</Text>}
+              <Text wrap="truncate-end">
+                Adds {rules.added.length} rule{rules.added.length === 1 ? '' : 's'} and {here.custom.length} pattern{here.custom.length === 1 ? '' : 's'}
+              </Text>
+              {here.custom.map(c => (
+                <Text dimColor wrap="truncate-end">/{c.pattern}/ {c.note}</Text>
+              ))}
+              {rules.removed.length > 0 && <Text color={TONE.warn}>{GLYPH.warn} Turns off here: {rules.removed.join(', ')}</Text>}
+              {rules.refused.length > 0 && <Text color={TONE.warn}>{GLYPH.warn} Wants to turn off: {rules.refused.join(', ')}. Still on until you allow it.</Text>}
+              {here.problems.slice(0, 5).map(p => (
+                <Text color={TONE.bad} wrap="truncate-end">{GLYPH.fail} {p}</Text>
+              ))}
+              {here.disable.length > 0 && (
+                <Button
+                  key="trust"
+                  plain
+                  label={isTrusted(cfg, here) ? 'stop letting this project turn rules off' : 'let this project turn rules off'}
+                  onPress={() =>
+                    void save($, c => ({
+                      ...c,
+                      trusted: isTrusted(c, here) ? (c.trusted ?? []).filter(r => r !== here.root) : [...(c.trusted ?? []), here.root],
+                    }))
+                  }
+                />
+              )}
+            </Box>,
+          )}
+
         {section(
           kit,
           'Rules',
           RULES.map(rule => {
-            const isOn = cfg.enabled.includes(rule.id)
+            const mine = cfg.enabled.includes(rule.id)
+            const isOn = rules.enabled.includes(rule.id)
+            const source = rules.added.includes(rule.id) ? 'on: project file' : rules.removed.includes(rule.id) ? 'off: project file' : undefined
 
             return (
               <Box flexDirection="column">
@@ -506,8 +667,9 @@ export const register: Register = on => {
                     key={`rule-${rule.id}`}
                     plain
                     label={rule.title}
-                    onPress={() => void save($, c => ({ ...c, enabled: isOn ? c.enabled.filter(id => id !== rule.id) : [...c.enabled, rule.id] }))}
+                    onPress={() => void save($, c => ({ ...c, enabled: mine ? c.enabled.filter(id => id !== rule.id) : [...c.enabled, rule.id] }))}
                   />
+                  {source !== undefined && <Text dimColor>{source}</Text>}
                 </Box>
                 <Box paddingLeft={2}>
                   <Text dimColor wrap="truncate-end">
